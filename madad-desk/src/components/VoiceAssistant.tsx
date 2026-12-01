@@ -1,6 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, RotateCcw, Send, Square, Volume2, VolumeX, X } from 'lucide-react';
 import { apiFetch } from '../lib/apiClient.ts';
+import {
+  blobToBase64,
+  pickSupportedRecorderMimeType,
+  SILENT_WAV_DATA_URI,
+  stripMimeCodecs,
+} from '../lib/audioUtils.ts';
 import { Lang } from '../lib/i18n.ts';
 
 type VoiceState = 'idle' | 'listening' | 'processing' | 'responding' | 'error';
@@ -43,7 +49,13 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
 }) => {
   const [open, setOpen] = useState(false);
   const [voiceState, setVoiceState] = useState<VoiceState>('idle');
-  const [consentGranted, setConsentGranted] = useState(false);
+  const [consentGranted, setConsentGranted] = useState(() => {
+    try {
+      return typeof window !== 'undefined' && window.localStorage.getItem('madad_mic_consent') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [muted, setMuted] = useState(false);
   const [transcript, setTranscript] = useState('');
   const [reply, setReply] = useState('');
@@ -53,14 +65,58 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
   const [errorMsg, setErrorMsg] = useState('');
   const [levels, setLevels] = useState<number[]>([0.15, 0.2, 0.15, 0.25, 0.15, 0.2, 0.15]);
   const [supportNote, setSupportNote] = useState('');
+  const [currentAudioUrl, setCurrentAudioUrl] = useState<string | null>(null);
 
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const audioUrlRef = useRef<string | null>(null);
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const ttsUrlCacheRef = useRef<Map<string, string>>(new Map());
+  const unlockedElRef = useRef<HTMLAudioElement | null>(null);
   const recognitionRef = useRef<any>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const rafRef = useRef<number | null>(null);
+  const maxRecordTimerRef = useRef<number | null>(null);
+
+  // Preload browser SpeechSynthesis voices (Chrome loads them asynchronously)
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const warmVoices = () => {
+      try {
+        window.speechSynthesis.getVoices();
+      } catch {
+        // ignore
+      }
+    };
+    warmVoices();
+    window.speechSynthesis.addEventListener?.('voiceschanged', warmVoices);
+    return () => {
+      window.speechSynthesis.removeEventListener?.('voiceschanged', warmVoices);
+    };
+  }, []);
+
+  // Unlock persistent HTMLAudioElement inside synchronous user click handlers
+  const primeAudioElement = () => {
+    const el = audioElRef.current;
+    if (!el || unlockedElRef.current === el) return;
+    if (currentAudioUrl && !el.paused) return;
+    try {
+      el.src = SILENT_WAV_DATA_URI;
+      el.volume = 0.01;
+      const p = el.play();
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          el.pause();
+          el.currentTime = 0;
+          el.volume = 1;
+          unlockedElRef.current = el;
+        }).catch(() => {
+          el.volume = 1;
+        });
+      }
+    } catch {
+      el.volume = 1;
+    }
+  };
 
   const stopAudioPlayback = () => {
     try {
@@ -70,14 +126,13 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
     } catch {
       // ignore
     }
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.currentTime = 0;
-      audioRef.current = null;
-    }
-    if (audioUrlRef.current) {
-      URL.revokeObjectURL(audioUrlRef.current);
-      audioUrlRef.current = null;
+    if (audioElRef.current) {
+      audioElRef.current.pause();
+      try {
+        audioElRef.current.currentTime = 0;
+      } catch {
+        // ignore
+      }
     }
     setVoiceState((prev) => (prev === 'responding' ? 'idle' : prev));
   };
@@ -85,6 +140,10 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
   const cleanupMic = () => {
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
     rafRef.current = null;
+    if (maxRecordTimerRef.current) {
+      window.clearTimeout(maxRecordTimerRef.current);
+      maxRecordTimerRef.current = null;
+    }
     if (audioCtxRef.current) {
       audioCtxRef.current.close().catch(() => {});
       audioCtxRef.current = null;
@@ -96,13 +155,51 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
     setLevels([0.15, 0.2, 0.15, 0.25, 0.15, 0.2, 0.15]);
   };
 
-  const speakText = async (textToSpeak: string, targetLang: Lang) => {
-    if (muted || !textToSpeak.trim()) return;
+  const playBlobUrl = async (objectUrl: string, targetLang: Lang) => {
+    setCurrentAudioUrl(objectUrl);
+    const el = audioElRef.current || new Audio();
+    audioElRef.current = el;
+    el.src = objectUrl;
+    el.volume = 1;
+    el.onended = () => setVoiceState('idle');
+    el.onerror = () => {
+      setVoiceState('error');
+      setErrorMsg(
+        targetLang === 'ur'
+          ? 'آڈیو چلانے میں مسئلہ آیا۔ نیچے آڈیو پلیئر سے دوبارہ چلائیں۔'
+          : 'Audio playback error. Please use the audio player below.'
+      );
+    };
+
+    try {
+      await el.play();
+    } catch {
+      setVoiceState('idle');
+      setSupportNote(
+        targetLang === 'ur'
+          ? 'آواز سننے کے لیے نیچے پلے (▶) بٹن یا "سنیں" دبائیں۔'
+          : 'Browser paused autoplay. Tap Play (▶) below to listen.'
+      );
+    }
+  };
+
+  const speakText = async (textToSpeak: string, requestedLang: Lang) => {
+    const clean = textToSpeak.trim();
+    if (muted || !clean) return;
     stopAudioPlayback();
     setErrorMsg('');
     setSupportNote('');
+
+    const targetLang: Lang = /[\u0600-\u06FF]/.test(clean) ? 'ur' : requestedLang;
     setReplyLang(targetLang);
     setVoiceState('responding');
+
+    const cacheKey = `${targetLang}:${clean}`;
+    const cachedUrl = ttsUrlCacheRef.current.get(cacheKey);
+    if (cachedUrl) {
+      await playBlobUrl(cachedUrl, targetLang);
+      return;
+    }
 
     try {
       // Fast local speech only for English when a real local English voice exists
@@ -110,7 +207,7 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
         const voices = window.speechSynthesis.getVoices();
         const enVoice = voices.find((v) => /^en/i.test(v.lang));
         if (enVoice) {
-          const utter = new SpeechSynthesisUtterance(textToSpeak);
+          const utter = new SpeechSynthesisUtterance(clean);
           utter.voice = enVoice;
           utter.lang = enVoice.lang;
           utter.rate = 0.96;
@@ -121,67 +218,67 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
         }
       }
 
-      // Always synthesize Urdu (and English fallback) via Gemini TTS WAV endpoint
+      // Synthesize Urdu (and English fallback) via Gemini TTS WAV endpoint
       const res = await apiFetch<{ audioBase64: string; mimeType: string }>('/api/ai/voice/tts', {
         method: 'POST',
-        body: JSON.stringify({ text: textToSpeak, lang: targetLang }),
+        body: JSON.stringify({ text: clean, lang: targetLang }),
       });
 
       const objectUrl = base64ToBlobUrl(res.audioBase64, res.mimeType || 'audio/wav');
-      audioUrlRef.current = objectUrl;
-      const audio = new Audio(objectUrl);
-      audioRef.current = audio;
-
-      audio.onended = () => {
-        setVoiceState('idle');
-      };
-      audio.onerror = () => {
-        setVoiceState('error');
-        setErrorMsg(
-          targetLang === 'ur'
-            ? 'آڈیو چلانے میں مسئلہ آیا۔ دوبارہ سنیں بٹن دبائیں۔'
-            : 'Audio playback error. Please tap Repeat to listen.'
-        );
-      };
-
-      try {
-        await audio.play();
-      } catch {
-        setVoiceState('idle');
-        setSupportNote(
-          targetLang === 'ur'
-            ? 'آواز سننے کے لیے نیچے "دوبارہ سنیں" بٹن دبائیں۔'
-            : 'Browser blocked autoplay. Tap the Repeat icon below to listen.'
-        );
+      if (ttsUrlCacheRef.current.size >= 25) {
+        const oldestKey = ttsUrlCacheRef.current.keys().next().value;
+        if (oldestKey) {
+          const oldUrl = ttsUrlCacheRef.current.get(oldestKey);
+          if (oldUrl) URL.revokeObjectURL(oldUrl);
+          ttsUrlCacheRef.current.delete(oldestKey);
+        }
       }
+      ttsUrlCacheRef.current.set(cacheKey, objectUrl);
+
+      await playBlobUrl(objectUrl, targetLang);
     } catch (err: any) {
-      // Fallback to browser SpeechSynthesis ONLY if browser has an Urdu voice for ur
+      // Fallback to browser SpeechSynthesis ONLY if browser actually has an Urdu/English voice installed
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         const voices = window.speechSynthesis.getVoices();
         const prefix = targetLang === 'ur' ? /^ur/i : /^en/i;
         const matched = voices.find((v) => prefix.test(v.lang));
         if (matched) {
-          const utter = new SpeechSynthesisUtterance(textToSpeak);
+          const utter = new SpeechSynthesisUtterance(clean);
           utter.voice = matched;
           utter.lang = matched.lang;
           utter.onend = () => setVoiceState('idle');
+          utter.onerror = () => setVoiceState('idle');
           window.speechSynthesis.speak(utter);
           setSupportNote(
             targetLang === 'ur'
-              ? 'سرور آڈیو دستیاب نہ ہونے پر براؤزر کی اردو آواز استعمال کی جا رہی ہے۔'
-              : 'Using browser speech synthesis.'
+              ? 'سرور آڈیو کوٹہ پورا ہونے پر ڈیوائس کی اردو آواز استعمال کی جا رہی ہے۔'
+              : 'Using device browser speech synthesis.'
           );
           return;
         }
       }
 
+      const rawMsg = String(err?.message || '');
+      const isQuota =
+        rawMsg.includes('quota') ||
+        rawMsg.includes('TTS_QUOTA_EXCEEDED') ||
+        rawMsg.includes('429') ||
+        rawMsg.includes('RESOURCE_EXHAUSTED');
+
       setVoiceState('error');
-      setErrorMsg(
-        err?.message ||
-          (targetLang === 'ur'
+      if (isQuota) {
+        setErrorMsg(
+          targetLang === 'ur'
+            ? 'آج کی مفت اردو وائس کوٹہ حد (10 فی دن) مکمل ہو گئی ہے۔ پورا اردو جواب اوپر تحریر میں پڑھیں یا بعد میں دوبارہ کوشش کریں۔'
+            : 'Daily free Gemini voice quota reached (10/day). The full answer is displayed above.'
+        );
+      } else {
+        setErrorMsg(
+          targetLang === 'ur'
             ? 'اردو آواز تیار نہیں ہو سکی۔ براہ کرم انٹرنیٹ یا سرور چیک کریں۔'
-            : 'Could not synthesize voice audio.')
-      );
+            : rawMsg || 'Could not synthesize voice audio.'
+        );
+      }
     }
   };
 
@@ -197,6 +294,8 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
     return () => {
       cleanupMic();
       stopAudioPlayback();
+      ttsUrlCacheRef.current.forEach((url) => URL.revokeObjectURL(url));
+      ttsUrlCacheRef.current.clear();
     };
   }, []);
 
@@ -246,7 +345,22 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
     }
   };
 
-  const startLiveWaveform = (stream: MediaStream) => {
+  const stopListening = () => {
+    try {
+      recognitionRef.current?.stop();
+    } catch {
+      // ignore
+    }
+    try {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+        mediaRecorderRef.current.stop();
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const startLiveWaveform = (stream: MediaStream, enableSilenceAutoStop: boolean) => {
     try {
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
       const ctx = new AudioCtx();
@@ -257,6 +371,9 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
       source.connect(analyser);
       const data = new Uint8Array(analyser.frequencyBinCount);
 
+      let speechDetected = false;
+      let lastSpeechAt = Date.now();
+
       const tick = () => {
         analyser.getByteFrequencyData(data);
         const bars = Array.from({ length: 7 }, (_, i) => {
@@ -264,6 +381,18 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
           return Math.max(0.15, Math.min(1, val / 180));
         });
         setLevels(bars);
+
+        if (enableSilenceAutoStop) {
+          const peak = Math.max(...bars);
+          if (peak >= 0.25) {
+            speechDetected = true;
+            lastSpeechAt = Date.now();
+          } else if (speechDetected && Date.now() - lastSpeechAt > 2200) {
+            stopListening();
+            return;
+          }
+        }
+
         rafRef.current = requestAnimationFrame(tick);
       };
       tick();
@@ -284,12 +413,17 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
       return;
     }
 
+    startLiveWaveform(stream, true);
     setSupportNote(
       targetLang === 'ur'
-        ? 'سرور اردو اسپیچ ٹرانسکرپشن فعال ہے — بولنے کے بعد "رک جائیں" دبائیں۔'
-        : 'Using server audio transcription — press Stop Listening when finished speaking.'
+        ? 'اردو ریکارڈنگ جاری ہے — اپنا سوال بولیں (خاموش ہونے پر یا "رک جائیں" دبانے پر خودکار بھیج دیا جائے گا)۔'
+        : 'Recording audio — speak your question and tap Stop Listening when finished.'
     );
-    const recorder = new MediaRecorder(stream);
+
+    const supportedMime = pickSupportedRecorderMimeType();
+    const recorder = supportedMime
+      ? new MediaRecorder(stream, { mimeType: supportedMime })
+      : new MediaRecorder(stream);
     mediaRecorderRef.current = recorder;
     const chunks: Blob[] = [];
     recorder.ondataavailable = (e) => {
@@ -297,44 +431,61 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
     };
     recorder.onstop = async () => {
       cleanupMic();
+      const blob = new Blob(chunks, {
+        type: recorder.mimeType || supportedMime || 'audio/webm',
+      });
+      if (!chunks.length || blob.size < 250) {
+        setVoiceState('error');
+        setErrorMsg(
+          targetLang === 'ur'
+            ? 'آواز واضح ریکارڈ نہیں ہوئی۔ مائیک کے قریب اردو بول کر دوبارہ کوشش کریں۔'
+            : 'No clear audio recorded. Please speak closer to the mic and try again.'
+        );
+        return;
+      }
+
       setVoiceState('processing');
       try {
-        const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
-        const buf = await blob.arrayBuffer();
-        const bytes = new Uint8Array(buf);
-        let bin = '';
-        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-        const base64 = btoa(bin);
+        const base64 = await blobToBase64(blob);
         const tr = await apiFetch<{ transcript: string; detectedLang: 'ur' | 'en' }>(
           '/api/ai/voice/transcribe',
           {
             method: 'POST',
             body: JSON.stringify({
               audioBase64: base64,
-              mimeType: blob.type || 'audio/webm',
+              mimeType: stripMimeCodecs(blob.type),
               langHint: targetLang,
             }),
           }
         );
-        if (tr.transcript) {
+        if (tr.transcript?.trim()) {
           await processQuery(tr.transcript, tr.detectedLang);
         } else {
-          setVoiceState('idle');
+          setVoiceState('error');
+          setErrorMsg(
+            targetLang === 'ur'
+              ? 'آواز سے الفاظ سمجھ نہیں آئے۔ براہ کرم واضح اردو بولیں یا نیچے ٹائپ کریں۔'
+              : 'Could not transcribe clear words from audio. Please try again or type below.'
+          );
         }
       } catch (err: any) {
         setVoiceState('error');
         setErrorMsg(err.message || 'Audio transcription failed.');
       }
     };
-    recorder.start();
+    recorder.start(250);
+    maxRecordTimerRef.current = window.setTimeout(() => {
+      stopListening();
+    }, 20000);
   };
 
   const startListening = async () => {
+    primeAudioElement();
     if (!consentGranted) {
       setErrorMsg(
         lang === 'ur'
-          ? 'مائیکروفون استعمال کرنے سے پہلے براہ کرم نیچے اجازت دیں۔'
-          : 'Please confirm microphone consent below before recording.'
+          ? 'مائیکروفون استعمال کرنے سے پہلے براہ کرم نیچے اجازت کا باکس ٹک کریں۔'
+          : 'Please check the microphone consent box below before recording.'
       );
       return;
     }
@@ -350,84 +501,79 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       streamRef.current = stream;
-      startLiveWaveform(stream);
 
-      if (SpeechRec) {
-        const rec = new SpeechRec();
-        recognitionRef.current = rec;
-        rec.lang = lang === 'ur' ? 'ur-PK' : 'en-US';
-        rec.interimResults = true;
-        rec.maxAlternatives = 1;
+      // Always use MediaRecorder + Gemini Urdu STT for Urdu (browser ur-PK SpeechRecognition silently fails on most systems)
+      if (lang === 'ur' || !SpeechRec) {
+        startMediaRecorder(stream, lang);
+        return;
+      }
 
-        let finalTranscript = '';
-        let fellBackToRecorder = false;
+      // English mode: try SpeechRecognition first, seamlessly fall back to MediaRecorder on ANY failure or empty end
+      startLiveWaveform(stream, false);
+      const rec = new SpeechRec();
+      recognitionRef.current = rec;
+      rec.lang = 'en-US';
+      rec.interimResults = true;
+      rec.maxAlternatives = 1;
 
-        rec.onresult = (event: any) => {
-          let interim = '';
-          for (let i = event.resultIndex; i < event.results.length; i++) {
-            const txt = event.results[i][0].transcript;
-            if (event.results[i].isFinal) finalTranscript += txt + ' ';
-            else interim += txt;
-          }
-          setTranscript((finalTranscript + interim).trim());
-        };
-        rec.onerror = (evt: any) => {
-          const code = evt?.error || '';
-          if (
-            (code === 'language-not-supported' ||
-              code === 'network' ||
-              code === 'service-not-allowed') &&
-            streamRef.current &&
-            !fellBackToRecorder
-          ) {
-            fellBackToRecorder = true;
-            startMediaRecorder(streamRef.current, lang);
-            return;
-          }
+      let finalTranscript = '';
+      let fellBackToRecorder = false;
+
+      rec.onresult = (event: any) => {
+        let interim = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const txt = event.results[i][0].transcript;
+          if (event.results[i].isFinal) finalTranscript += txt + ' ';
+          else interim += txt;
+        }
+        setTranscript((finalTranscript + interim).trim());
+      };
+      rec.onerror = (evt: any) => {
+        const code = evt?.error || '';
+        if (code === 'not-allowed') {
           cleanupMic();
           setVoiceState('error');
-          setErrorMsg(
-            lang === 'ur'
-              ? 'آواز سنائی نہیں دی۔ براہ کرم دوبارہ بولیں یا نیچے ٹائپ کریں۔'
-              : 'Could not capture speech clearly. Try again or type below.'
-          );
-        };
-        rec.onend = () => {
-          if (fellBackToRecorder) return;
+          setErrorMsg('Microphone permission denied. Please allow access or type below.');
+          return;
+        }
+        if (streamRef.current && !fellBackToRecorder) {
+          fellBackToRecorder = true;
           cleanupMic();
-          if (finalTranscript.trim()) {
-            processQuery(finalTranscript.trim(), lang);
-          } else {
-            setVoiceState((prev) => (prev === 'listening' ? 'idle' : prev));
-          }
-        };
-        rec.start();
-      } else {
-        startMediaRecorder(stream, lang);
-      }
+          navigator.mediaDevices
+            .getUserMedia({ audio: true })
+            .then((freshStream) => {
+              streamRef.current = freshStream;
+              startMediaRecorder(freshStream, lang);
+            })
+            .catch(() => {
+              setVoiceState('error');
+              setErrorMsg('Could not capture speech clearly. Try again or type below.');
+            });
+          return;
+        }
+        cleanupMic();
+        setVoiceState('error');
+        setErrorMsg('Could not capture speech clearly. Try again or type below.');
+      };
+      rec.onend = () => {
+        if (fellBackToRecorder) return;
+        cleanupMic();
+        if (finalTranscript.trim()) {
+          processQuery(finalTranscript.trim(), lang);
+        } else {
+          setVoiceState('error');
+          setErrorMsg('No speech detected. Speak clearly or switch to Urdu/type below.');
+        }
+      };
+      rec.start();
     } catch {
       cleanupMic();
       setVoiceState('error');
       setErrorMsg(
         lang === 'ur'
-          ? 'مائیکروفون کی اجازت مسترد کر دی گئی۔ براہ کرم ٹائپ کر کے پوچھیں۔'
+          ? 'مائیکروفون کی اجازت مسترد کر دی گئی۔ براہ کرم براؤزر سے اجازت دیں یا نیچے ٹائپ کریں۔'
           : 'Microphone permission denied. Please allow access or use the text input.'
       );
-    }
-  };
-
-  const stopListening = () => {
-    try {
-      recognitionRef.current?.stop();
-    } catch {
-      // ignore
-    }
-    try {
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
-        mediaRecorderRef.current.stop();
-      }
-    } catch {
-      // ignore
     }
   };
 
@@ -461,6 +607,7 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
         <div className="flex items-center gap-1.5">
           <button
             onClick={() => {
+              primeAudioElement();
               if (!muted) stopAudioPlayback();
               setMuted(!muted);
             }}
@@ -484,7 +631,7 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
         </div>
       </div>
 
-      <div className="p-4 space-y-3">
+      <div className="p-4 space-y-3 max-h-[80vh] overflow-y-auto">
         <div className="flex items-center justify-between text-xs text-[#5A655D]">
           <span>
             {lang === 'ur' ? 'حالت:' : 'State:'}{' '}
@@ -528,11 +675,21 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
         </div>
 
         {!consentGranted && (
-          <label className="flex items-start gap-2 rounded-lg border border-[#CED6CC] bg-[#DCE6DA]/35 p-3 text-xs text-[#202923] cursor-pointer">
+          <label className="flex items-start gap-2 rounded-lg border border-[#B77B50]/50 bg-[#DCE6DA]/35 p-3 text-xs text-[#202923] cursor-pointer">
             <input
               type="checkbox"
               checked={consentGranted}
-              onChange={(e) => setConsentGranted(e.target.checked)}
+              onChange={(e) => {
+                primeAudioElement();
+                const checked = e.target.checked;
+                setConsentGranted(checked);
+                try {
+                  window.localStorage.setItem('madad_mic_consent', checked ? '1' : '0');
+                } catch {
+                  // ignore
+                }
+                if (checked) setErrorMsg('');
+              }}
               className="mt-0.5"
             />
             <span>
@@ -546,11 +703,14 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           {voiceState === 'listening' ? (
             <button
-              onClick={stopListening}
+              onClick={() => {
+                primeAudioElement();
+                stopListening();
+              }}
               className="flex-1 flex items-center justify-center gap-2 rounded-lg bg-[#A94F40] px-4 py-2.5 text-sm font-semibold text-white"
             >
               <Square className="h-4 w-4" />
-              <span>{lang === 'ur' ? 'رک جائیں' : 'Stop Listening'}</span>
+              <span>{lang === 'ur' ? 'رک جائیں اور بھیجیں' : 'Stop & Send'}</span>
             </button>
           ) : (
             <button
@@ -565,7 +725,7 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
                     ? 'سمجھ رہا ہوں...'
                     : 'Processing...'
                   : lang === 'ur'
-                    ? 'بولیں'
+                    ? 'اردو میں بولیں'
                     : 'Tap to Speak'}
               </span>
             </button>
@@ -582,7 +742,10 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
 
           {reply && voiceState !== 'responding' && (
             <button
-              onClick={() => speakText(reply, replyLang)}
+              onClick={() => {
+                primeAudioElement();
+                speakText(reply, replyLang);
+              }}
               className="flex items-center gap-1 rounded-lg border border-[#CED6CC] bg-white px-2.5 py-2.5 text-xs font-semibold text-[#17372E]"
               title={lang === 'ur' ? 'دوبارہ سنیں' : 'Repeat'}
               aria-label="Repeat response"
@@ -593,6 +756,14 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
           )}
         </div>
 
+        {/* Native Audio Player when synthesized audio is ready (also keeps persistent element mounted for unlock) */}
+        <audio
+          ref={audioElRef}
+          controls={Boolean(currentAudioUrl)}
+          className={currentAudioUrl ? 'w-full h-9 rounded-lg' : 'hidden'}
+          preload="auto"
+        />
+
         {/* Quick prompts */}
         <div className="flex flex-wrap gap-1.5">
           {QUICK_PROMPTS[lang].map((qp) => (
@@ -600,7 +771,10 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
               key={qp}
               type="button"
               disabled={voiceState === 'processing'}
-              onClick={() => processQuery(qp, lang)}
+              onClick={() => {
+                primeAudioElement();
+                processQuery(qp, lang);
+              }}
               className="rounded-lg border border-[#CED6CC] bg-white px-2.5 py-1 text-[11px] font-medium text-[#17372E] hover:bg-[#DCE6DA]/50 disabled:opacity-50"
             >
               {qp}
@@ -649,6 +823,7 @@ export const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
           onSubmit={(e) => {
             e.preventDefault();
             if (!textInput.trim()) return;
+            primeAudioElement();
             const msg = textInput;
             setTextInput('');
             processQuery(msg, lang);

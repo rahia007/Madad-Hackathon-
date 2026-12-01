@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { apiFetch, getMemoryAuthToken } from '../../lib/apiClient.ts';
 import { Lang } from '../../lib/i18n.ts';
+import { triggerCelebration } from '../CelebrationFeedback.tsx';
 import { ConfidenceGauge } from '../ConfidenceGauge.tsx';
 import { PolicyRagExplorer } from '../PolicyRagExplorer.tsx';
 
@@ -155,6 +156,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ activeTab, lang }) => 
         }),
       });
       setNotice(`Rule v${res.rule.version} is now live. Historical decisions remain bound to their original rule versions.`);
+      triggerCelebration({
+        title: lang === 'ur' ? 'نئی پالیسی شائع ہو گئی' : 'New Policy Version Published',
+        subtitle:
+          lang === 'ur'
+            ? 'نئی درخواستیں اب اس ورژن کے تحت چیک ہوں گی۔'
+            : 'Historical cases remain bound to their original versions.',
+        badge: `v${res.rule.version}`,
+        variant: 'confetti',
+      });
       await loadAll();
     } catch (err: any) {
       setError(err.message);
@@ -185,6 +195,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ activeTab, lang }) => 
         body: JSON.stringify({ name: newKeyName, role: newKeyRole }),
       });
       setCreatedRawKey(res.rawKey);
+      triggerCelebration({
+        title: lang === 'ur' ? 'نئی API کلید جاری کر دی گئی' : 'API Key Issued',
+        subtitle: `Scoped for ${newKeyRole} access.`,
+        variant: 'check',
+      });
       setNewKeyName('');
       await loadAll();
     } catch (err: any) {
@@ -221,6 +236,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ activeTab, lang }) => 
       setCreatedWebhookSecret(res.rawSecret);
       setWhName('');
       setNotice('Outbound webhook registered with HMAC-SHA256 signing.');
+      triggerCelebration({
+        title: lang === 'ur' ? 'ویب ہک رجسٹر ہو گیا' : 'Outbound Webhook Registered',
+        subtitle: 'HMAC-SHA256 signing active.',
+        variant: 'check',
+      });
       await loadAll();
     } catch (err: any) {
       setError(err.message);

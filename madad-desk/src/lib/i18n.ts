@@ -39,6 +39,7 @@ export const COPY = {
     policy: { en: 'Policy RAG', ur: 'پالیسی رہنما' },
     services: { en: 'API & Mocks', ur: 'سروسز اور API' },
     audit: { en: 'Audit Ledger', ur: 'آڈٹ ریکارڈ' },
+    presentation: { en: 'Presentation & PDF', ur: 'پریزنٹیشن اور پی ڈی ایف' },
   },
   applyForm: {
     heading: { en: 'Apply for Relief Assistance', ur: 'امدادی گرانٹ کے لیے درخواست' },

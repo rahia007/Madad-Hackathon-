@@ -1,0 +1,259 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4.1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Hardened Primitives ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isBootstrappedAdmin() {
+      return isEmailVerified() && request.auth.token.email == 'rahiasarfraz@gmail.com';
+    }
+
+    function isAdmin() {
+      return isEmailVerified() && (
+        isBootstrappedAdmin() ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // --- Entity Validation Blueprints (Synchronized with firebase-blueprint.json) ---
+    function isValidAdminRecord(data, adminId) {
+      return data.keys().hasAll(['uid', 'role', 'grantedBy', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'role', 'grantedBy', 'createdAt'])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == adminId
+        && data.role is string
+        && data.role == 'admin'
+        && data.grantedBy is string
+        && isValidId(data.grantedBy)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidUserPreferences(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'preferredLang',
+          'preferredDistrict',
+          'voiceGuidanceEnabled',
+          'highContrastMode',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'preferredLang',
+          'preferredDistrict',
+          'voiceGuidanceEnabled',
+          'highContrastMode',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.preferredLang is string
+        && data.preferredLang in ['en', 'ur']
+        && data.preferredDistrict is string
+        && data.preferredDistrict.size() >= 2
+        && data.preferredDistrict.size() <= 80
+        && data.voiceGuidanceEnabled is bool
+        && data.highContrastMode is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBookmarkTags(tags) {
+      return tags is list
+        && tags.size() <= 5
+        && (
+          tags.size() == 0 ||
+          (tags[0] is string && tags[0].size() >= 1 && tags[0].size() <= 32)
+        );
+    }
+
+    function isValidReliefBookmark(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'title',
+          'category',
+          'district',
+          'status',
+          'note',
+          'tags',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'title',
+          'category',
+          'district',
+          'status',
+          'note',
+          'tags',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.title is string
+        && data.title.size() >= 2
+        && data.title.size() <= 140
+        && data.category is string
+        && data.category in ['eligibility', 'policy_citation', 'scam_alert', 'kiosk_visit']
+        && data.district is string
+        && data.district.size() >= 2
+        && data.district.size() <= 80
+        && data.status is string
+        && data.status in ['active', 'completed', 'archived']
+        && data.note is string
+        && data.note.size() <= 600
+        && isValidBookmarkTags(data.tags)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Match Blocks ---
+
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(adminId)
+        && isValidAdminRecord(incoming(), adminId)
+        && incoming().grantedBy == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(adminId)
+        && isValidAdminRecord(incoming(), adminId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'grantedBy']);
+      allow delete: if isAdmin() && isValidId(adminId);
+    }
+
+    match /users/{userId}/private/{docId} {
+      allow get: if isSignedIn()
+        && isValidId(userId)
+        && isValidId(docId)
+        && docId == 'preferences'
+        && (isOwner(userId) || isAdmin());
+      allow list: if false;
+      allow create: if isEmailVerified()
+        && isValidId(userId)
+        && isValidId(docId)
+        && docId == 'preferences'
+        && (isOwner(userId) || isAdmin())
+        && isValidUserPreferences(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEmailVerified()
+        && isValidId(userId)
+        && isValidId(docId)
+        && docId == 'preferences'
+        && isValidUserPreferences(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'preferredLang',
+              'preferredDistrict',
+              'voiceGuidanceEnabled',
+              'highContrastMode',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isEmailVerified()
+        && isValidId(userId)
+        && isValidId(docId)
+        && docId == 'preferences'
+        && (isOwner(userId) || isAdmin());
+    }
+
+    match /users/{userId}/bookmarks/{bookmarkId} {
+      allow get: if isSignedIn()
+        && isValidId(userId)
+        && isValidId(bookmarkId)
+        && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && (
+        (userId == request.auth.uid && resource.data.ownerId == request.auth.uid) ||
+        isAdmin()
+      );
+      allow create: if isEmailVerified()
+        && isValidId(userId)
+        && isValidId(bookmarkId)
+        && (isOwner(userId) || isAdmin())
+        && isValidReliefBookmark(incoming(), userId)
+        && incoming().status in ['active', 'completed']
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEmailVerified()
+        && isValidId(userId)
+        && isValidId(bookmarkId)
+        && isValidReliefBookmark(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isOwner(userId)
+            && existing().status != 'archived'
+            && (
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'title',
+                  'category',
+                  'district',
+                  'note',
+                  'tags',
+                  'updatedAt'
+                ])
+              ) ||
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+                && incoming().status in ['active', 'completed', 'archived']
+              )
+            )
+          )
+        );
+      allow delete: if isEmailVerified()
+        && isValidId(userId)
+        && isValidId(bookmarkId)
+        && (isOwner(userId) || isAdmin());
+    }
+  }
+}

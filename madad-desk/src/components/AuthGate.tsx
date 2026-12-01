@@ -1,9 +1,15 @@
-import React, { useState } from 'react';
+import React, { Suspense, lazy, useState } from 'react';
 import { signInWithPopup } from 'firebase/auth';
-import { ArrowRight, ShieldCheck, Users } from 'lucide-react';
+import { ArrowRight, Box, ShieldCheck, Users } from 'lucide-react';
 import { auth, googleAuthProvider } from '../lib/firebase.ts';
 import { apiFetch, setMemoryAuthToken } from '../lib/apiClient.ts';
 import { COPY, Lang, t } from '../lib/i18n.ts';
+
+const ReliefHubScene = lazy(() =>
+  import('./three/ReliefHubScene.tsx').then((m) => ({
+    default: m.ReliefHubScene,
+  }))
+);
 
 export interface AuthenticatedUser {
   id: number;
@@ -33,6 +39,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [imgFailed, setImgFailed] = useState(false);
+  const [show3DPreview, setShow3DPreview] = useState(false);
 
   const handleGoogleSignIn = async () => {
     setError('');
@@ -146,6 +153,14 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           {t(COPY.brand, lang)}
         </span>
         <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setShow3DPreview(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#17372E] bg-white px-3.5 py-2 text-sm font-semibold text-[#17372E] hover:bg-[#DCE6DA]/50 whitespace-nowrap"
+          >
+            <Box className="h-4 w-4 text-[#B77B50]" />
+            <span>{lang === 'ur' ? '3D مرکز دیکھیں' : '3D Civic Hub'}</span>
+          </button>
           <button
             onClick={() => onToggleLang(lang === 'ur' ? 'en' : 'ur')}
             className="rounded-lg border border-[#CED6CC] bg-white px-3.5 py-2 text-sm font-medium text-[#17372E] hover:bg-[#DCE6DA]/50 whitespace-nowrap"
@@ -344,6 +359,17 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           </form>
         </div>
       </main>
+      {show3DPreview && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-40 flex items-center justify-center bg-[#17372E] text-sm font-semibold text-[#F4EFE5]">
+              {lang === 'ur' ? '3D منظر لوڈ ہو رہا ہے...' : 'Loading 3D Civic Hub...'}
+            </div>
+          }
+        >
+          <ReliefHubScene lang={lang} onClose={() => setShow3DPreview(false)} />
+        </Suspense>
+      )}
     </div>
   );
 };

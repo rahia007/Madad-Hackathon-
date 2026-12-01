@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { motion } from 'motion/react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -17,6 +18,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { apiFetch } from '../../lib/apiClient.ts';
+import { blobToBase64, pickSupportedRecorderMimeType, stripMimeCodecs } from '../../lib/audioUtils.ts';
 import { COPY, Lang, ROUTE_LABELS, STATUS_LABELS, t } from '../../lib/i18n.ts';
 import {
   clearLocalDraft,
@@ -30,6 +32,8 @@ import {
   saveLocalDraft,
   SyncHistoryEvent,
 } from '../../lib/offlineQueue.ts';
+import { InlineSuccessCheckmark, triggerCelebration } from '../CelebrationFeedback.tsx';
+import { CloudChecklistPanel } from '../CloudChecklistPanel.tsx';
 import { ConfidenceGauge } from '../ConfidenceGauge.tsx';
 import { DecisionRoomModal } from '../DecisionRoomModal.tsx';
 import { PolicyRagExplorer } from '../PolicyRagExplorer.tsx';
@@ -279,6 +283,14 @@ export const CitizenPortal: React.FC<CitizenPortalProps> = ({
           ? `${syncedCount} آف لائن درخواستیں سرور پر محفوظ ہو گئیں۔`
           : `Synchronized ${syncedCount} offline application(s) with server confirmation.`
       );
+      triggerCelebration({
+        title: lang === 'ur' ? 'آف لائن درخواستیں سنک ہو گئیں' : 'Offline Applications Synced',
+        subtitle:
+          lang === 'ur'
+            ? `${syncedCount} درخواستیں سرور پر محفوظ کر لی گئی ہیں۔`
+            : `${syncedCount} queued application(s) confirmed by the server.`,
+        variant: 'confetti',
+      });
     }
   };
 
@@ -314,6 +326,14 @@ export const CitizenPortal: React.FC<CitizenPortalProps> = ({
           ? 'مسودہ صرف اس ڈیوائس پر محفوظ ہوا ہے (آف لائن)۔'
           : 'Draft saved locally on this device (not yet synced to server).'
       );
+      triggerCelebration({
+        title: lang === 'ur' ? 'مسودہ ڈیوائس پر محفوظ' : 'Draft Saved Locally',
+        subtitle:
+          lang === 'ur'
+            ? 'انٹرنیٹ آنے پر آپ اسے مکمل کر کے بھیج سکتے ہیں۔'
+            : 'Ready to resume anytime from this device.',
+        variant: 'check',
+      });
       return;
     }
 
@@ -338,6 +358,15 @@ export const CitizenPortal: React.FC<CitizenPortalProps> = ({
           ? `مسودہ سرور پر محفوظ ہو گیا (${res.application.caseCode})۔`
           : `Draft saved on server (${res.application.caseCode}).`
       );
+      triggerCelebration({
+        title: lang === 'ur' ? 'مسودہ محفوظ ہو گیا' : 'Draft Saved',
+        subtitle:
+          lang === 'ur'
+            ? 'آپ "میری درخواستیں" سے کسی بھی وقت جمع کر سکتے ہیں۔'
+            : 'Submit anytime from My Applications.',
+        badge: res.application.caseCode,
+        variant: 'check',
+      });
       await loadCases();
     } catch (err: any) {
       setFormError(err.message);
@@ -380,6 +409,14 @@ export const CitizenPortal: React.FC<CitizenPortalProps> = ({
           ? 'انٹرنیٹ بند ہے۔ درخواست اس ڈیوائس کی قطار میں محفوظ ہو گئی ہے اور سگنل آتے ہی خودکار طور پر بھیجی جائے گی۔'
           : 'Offline mode: queued locally in IndexedDB. It has NOT synced to the server yet and will upload automatically when connectivity returns.'
       );
+      triggerCelebration({
+        title: lang === 'ur' ? 'آف لائن قطار میں محفوظ' : 'Queued Safely Offline',
+        subtitle:
+          lang === 'ur'
+            ? 'انٹرنیٹ بحال ہوتے ہی خودکار طور پر سرور کو بھیج دی جائے گی۔'
+            : 'Saved on device; will auto-sync as soon as connection returns.',
+        variant: 'check',
+      });
       return;
     }
 
@@ -412,6 +449,18 @@ export const CitizenPortal: React.FC<CitizenPortalProps> = ({
 
       await clearLocalDraft();
       setLastResult(res);
+      triggerCelebration({
+        title:
+          lang === 'ur'
+            ? 'درخواست کامیابی سے جمع ہو گئی'
+            : 'Application Submitted Successfully',
+        subtitle:
+          lang === 'ur'
+            ? 'آپ کی کیس سلپ اور جائزے کا نتیجہ نیچے تیار ہے۔'
+            : `Decision slip ready (${STATUS_LABELS[res.application?.status]?.en || res.application?.status || 'recorded'}).`,
+        badge: res.application?.caseCode,
+        variant: 'confetti',
+      });
       await loadCases();
     } catch (err: any) {
       setFormError(err.message || 'Submission failed.');
@@ -429,11 +478,21 @@ export const CitizenPortal: React.FC<CitizenPortalProps> = ({
         body: fd,
       });
       await loadCases();
+      const targetCase = cases.find((c) => c.id === appId);
       setFormNotice(
         lang === 'ur'
           ? 'دستاویز محفوظ طریقے سے اپ لوڈ ہو گئی۔'
           : 'Supporting document uploaded and scanned.'
       );
+      triggerCelebration({
+        title: lang === 'ur' ? 'ثبوت اپ لوڈ ہو گیا' : 'Supporting Proof Uploaded',
+        subtitle:
+          lang === 'ur'
+            ? 'دستاویز اسکین کر کے آپ کے کیس میں شامل کر دی گئی ہے۔'
+            : 'Document scanned and attached to your case record.',
+        badge: targetCase?.caseCode,
+        variant: 'confetti',
+      });
     } catch (err: any) {
       setFormError(err.message);
     }
@@ -442,6 +501,16 @@ export const CitizenPortal: React.FC<CitizenPortalProps> = ({
   const handleSubmitDraftCase = async (appId: number) => {
     try {
       await apiFetch(`/api/applications/${appId}/submit`, { method: 'POST' });
+      const targetCase = cases.find((c) => c.id === appId);
+      triggerCelebration({
+        title: lang === 'ur' ? 'مسودہ درخواست جمع ہو گئی' : 'Draft Application Submitted',
+        subtitle:
+          lang === 'ur'
+            ? 'آپ کی درخواست کا باقاعدہ جائزہ شروع ہو گیا ہے۔'
+            : 'Your application is now active in the evaluation pipeline.',
+        badge: targetCase?.caseCode,
+        variant: 'confetti',
+      });
       await loadCases();
     } catch (err: any) {
       setFormError(err.message);
@@ -520,6 +589,11 @@ export const CitizenPortal: React.FC<CitizenPortalProps> = ({
 
     const msg = lang === 'ur' ? ext.confirmationUr : ext.confirmationEn;
     setFormNotice(msg);
+    triggerCelebration({
+      title: lang === 'ur' ? 'فارم خودکار بھر گیا' : 'Voice Auto-Fill Complete',
+      subtitle: msg,
+      variant: 'check',
+    });
     onSpeakText(msg);
   };
 
@@ -546,7 +620,9 @@ export const CitizenPortal: React.FC<CitizenPortalProps> = ({
   const toggleVoiceFormMic = async () => {
     if (voiceRecording) {
       try {
-        voiceRecorderRef.current?.stop();
+        if (voiceRecorderRef.current && voiceRecorderRef.current.state === 'recording') {
+          voiceRecorderRef.current.stop();
+        }
       } catch {
         // ignore
       }
@@ -558,7 +634,10 @@ export const CitizenPortal: React.FC<CitizenPortalProps> = ({
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       voiceStreamRef.current = stream;
-      const recorder = new MediaRecorder(stream);
+      const supportedMime = pickSupportedRecorderMimeType();
+      const recorder = supportedMime
+        ? new MediaRecorder(stream, { mimeType: supportedMime })
+        : new MediaRecorder(stream);
       voiceRecorderRef.current = recorder;
       const chunks: Blob[] = [];
       recorder.ondataavailable = (e) => {
@@ -568,18 +647,27 @@ export const CitizenPortal: React.FC<CitizenPortalProps> = ({
         setVoiceRecording(false);
         voiceStreamRef.current?.getTracks().forEach((t) => t.stop());
         voiceStreamRef.current = null;
+
+        const blob = new Blob(chunks, {
+          type: recorder.mimeType || supportedMime || 'audio/webm',
+        });
+        if (!chunks.length || blob.size < 250) {
+          setFormError(
+            lang === 'ur'
+              ? 'آواز ریکارڈ نہیں ہو سکی۔ براہ کرم مائیک آن کر کے 2 سے 5 سیکنڈ اردو بولیں اور پھر روکیں۔'
+              : 'No clear audio was captured. Please speak for 2–5 seconds before stopping.'
+          );
+          return;
+        }
+
         setVoiceFilling(true);
         try {
-          const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
-          const buf = await blob.arrayBuffer();
-          const bytes = new Uint8Array(buf);
-          let bin = '';
-          for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+          const audioBase64 = await blobToBase64(blob);
           const ext = await apiFetch('/api/ai/voice/fill-form', {
             method: 'POST',
             body: JSON.stringify({
-              audioBase64: btoa(bin),
-              mimeType: blob.type || 'audio/webm',
+              audioBase64,
+              mimeType: stripMimeCodecs(blob.type),
               lang,
             }),
           });
@@ -590,8 +678,13 @@ export const CitizenPortal: React.FC<CitizenPortalProps> = ({
           setVoiceFilling(false);
         }
       };
-      recorder.start();
+      recorder.start(250);
       setVoiceRecording(true);
+      setFormNotice(
+        lang === 'ur'
+          ? 'سن رہا ہوں — اردو میں اپنا نام، شناختی کارڈ، عمر، آمدن اور ضلع بولیں، پھر "ریکارڈنگ روکیں" دبائیں۔'
+          : 'Listening — speak your name, CNIC, age, income, and district, then click Stop & Fill Form.'
+      );
     } catch {
       setFormError(
         lang === 'ur'
@@ -915,15 +1008,24 @@ export const CitizenPortal: React.FC<CitizenPortalProps> = ({
 
         {/* Decision Slip after submission */}
         {lastResult?.application && lastResult?.decision && (
-          <div className="rounded-xl border border-[#17372E]/35 bg-[#FAF7F0] p-6 sm:p-8 space-y-5">
+          <motion.div
+            key={lastResult.application.id || lastResult.application.caseCode}
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
+            className="rounded-xl border border-[#17372E]/35 bg-[#FAF7F0] p-6 sm:p-8 space-y-5"
+          >
             <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#CED6CC] pb-4">
-              <div>
-                <p className="font-mono-tabular text-xs text-[#5A655D]">
-                  {lastResult.application.caseCode} · Rule v{lastResult.application.ruleVersion}
-                </p>
-                <h3 className="font-editorial text-2xl font-semibold text-[#17372E] mt-0.5">
-                  {STATUS_LABELS[lastResult.application.status]?.[lang] || lastResult.application.status}
-                </h3>
+              <div className="flex items-start gap-3">
+                <InlineSuccessCheckmark size={28} className="mt-0.5" />
+                <div>
+                  <p className="font-mono-tabular text-xs text-[#5A655D]">
+                    {lastResult.application.caseCode} · Rule v{lastResult.application.ruleVersion}
+                  </p>
+                  <h3 className="font-editorial text-2xl font-semibold text-[#17372E] mt-0.5">
+                    {STATUS_LABELS[lastResult.application.status]?.[lang] || lastResult.application.status}
+                  </h3>
+                </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <button
@@ -964,7 +1066,7 @@ export const CitizenPortal: React.FC<CitizenPortalProps> = ({
               autoThreshold={0.909}
               lang={lang}
             />
-          </div>
+          </motion.div>
         )}
 
         {decisionRoomAppId && (
@@ -1546,6 +1648,8 @@ export const CitizenPortal: React.FC<CitizenPortalProps> = ({
           </ul>
         </div>
       )}
+
+      <CloudChecklistPanel lang={lang} defaultDistrict={district || 'Karachi South'} />
     </div>
   );
 };

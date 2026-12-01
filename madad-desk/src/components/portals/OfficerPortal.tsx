@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Bot, Eye, ScanLine, Search, ShieldAlert } from 'lucide-react';
 import { apiFetch } from '../../lib/apiClient.ts';
 import { Lang, ROUTE_LABELS, STATUS_LABELS } from '../../lib/i18n.ts';
+import { triggerCelebration } from '../CelebrationFeedback.tsx';
 import { ConfidenceGauge } from '../ConfidenceGauge.tsx';
 import { DecisionRoomModal } from '../DecisionRoomModal.tsx';
 import { QrVerifyModal } from '../QrSlipModal.tsx';
@@ -65,8 +66,9 @@ export const OfficerPortal: React.FC<OfficerPortalProps> = ({ lang }) => {
           body: JSON.stringify({ decision, note }),
         }
       );
+      const statusText = res.status.replace(/_/g, ' ');
       setActionMsg(
-        `Decision recorded (${res.status.replace(/_/g, ' ')}).${
+        `Decision recorded (${statusText}).${
           res.payoutResult
             ? ` Mock payment adapter: ${
                 res.payoutResult.disbursed
@@ -76,6 +78,23 @@ export const OfficerPortal: React.FC<OfficerPortalProps> = ({ lang }) => {
             : ''
         }`
       );
+      const caseCode = queue.find((q) => q.id === appId)?.caseCode;
+      triggerCelebration({
+        title:
+          lang === 'ur'
+            ? decision === 'approve'
+              ? 'درخواست منظور کر دی گئی'
+              : 'افسر کا فیصلہ محفوظ ہو گیا'
+            : decision === 'approve'
+              ? 'Case Approved & Logged'
+              : 'Review Decision Recorded',
+        subtitle:
+          lang === 'ur'
+            ? 'آڈٹ ریکارڈ اور کیس سلپ اپ ڈیٹ کر دی گئی ہے۔'
+            : `Audit trail updated (${statusText}).`,
+        badge: caseCode,
+        variant: decision === 'approve' ? 'confetti' : 'check',
+      });
       await load();
     } catch (err: any) {
       setErrorMsg(err.message);

@@ -1,0 +1,170 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Server/admin-controlled administrator grant document for Firestore RBAC.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the administrator."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "description": "Administrator role identifier."
+        },
+        "grantedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the administrator who granted access."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": ["uid", "role", "grantedBy", "createdAt"]
+    },
+    "UserPreferences": {
+      "title": "UserPreferences",
+      "description": "Private per-user accessibility and bilingual workspace preferences stored under split private subcollection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the profile owner."
+        },
+        "preferredLang": {
+          "type": "string",
+          "enum": ["en", "ur"],
+          "description": "Preferred UI language."
+        },
+        "preferredDistrict": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "description": "Selected district for civic relief guidance."
+        },
+        "voiceGuidanceEnabled": {
+          "type": "boolean",
+          "description": "Whether spoken bilingual guidance is active."
+        },
+        "highContrastMode": {
+          "type": "boolean",
+          "description": "Whether high-contrast accessibility mode is enabled."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "preferredLang",
+        "preferredDistrict",
+        "voiceGuidanceEnabled",
+        "highContrastMode",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ReliefBookmark": {
+      "title": "ReliefBookmark",
+      "description": "User-owned civic relief checklist item, policy citation bookmark, or field case reminder synced to Firestore.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the bookmark owner."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 140,
+          "description": "Short bookmark or action reminder title."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["eligibility", "policy_citation", "scam_alert", "kiosk_visit"],
+          "description": "Category of civic relief item."
+        },
+        "district": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "description": "Associated district name."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "completed", "archived"],
+          "description": "Lifecycle state; archived is terminal."
+        },
+        "note": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 600,
+          "description": "Optional non-PII personal reminder note."
+        },
+        "tags": {
+          "type": "array",
+          "description": "Up to 5 short tags (1-32 chars each).",
+          "maxLength": 5
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "category",
+        "district",
+        "status",
+        "note",
+        "tags",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Administrator registry for RBAC checks."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPreferences" },
+      "description": "Owner-isolated private user preferences document (docId fixed to 'preferences')."
+    },
+    "/users/{userId}/bookmarks/{bookmarkId}": {
+      "schema": { "$ref": "#/entities/ReliefBookmark" },
+      "description": "Owner-isolated civic relief checklist bookmarks and policy citations."
+    }
+  }
+}

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { BookOpen, PlusCircle, Search, Volume2 } from 'lucide-react';
 import { apiFetch } from '../lib/apiClient.ts';
 import { Lang } from '../lib/i18n.ts';
+import { triggerCelebration } from './CelebrationFeedback.tsx';
 
 interface PolicyRagExplorerProps {
   lang: Lang;
@@ -83,7 +84,17 @@ export const PolicyRagExplorer: React.FC<PolicyRagExplorerProps> = ({
           contentUr,
         }),
       });
-      setNotice(`Policy circular ${code.toUpperCase()} published and indexed for RAG citations.`);
+      const upperCode = code.toUpperCase();
+      setNotice(`Policy circular ${upperCode} published and indexed for RAG citations.`);
+      triggerCelebration({
+        title: lang === 'ur' ? 'پالیسی سرکلر شائع ہو گیا' : 'Policy Circular Indexed',
+        subtitle:
+          lang === 'ur'
+            ? 'اب شہری اور افسران اس سے سوال پوچھ سکتے ہیں۔'
+            : 'Available immediately for RAG policy citations.',
+        badge: upperCode,
+        variant: 'confetti',
+      });
       setCode('');
       setTitleEn('');
       setTitleUr('');

@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
+import { MotionConfig } from 'motion/react';
 import { signOut } from 'firebase/auth';
 import {
   Bell,
+  Box,
   Download,
   LogOut,
   Wifi,
@@ -12,20 +14,28 @@ import { apiFetch, setMemoryAuthToken } from './lib/apiClient.ts';
 import { COPY, Lang, t } from './lib/i18n.ts';
 import { useOnlineStatus, usePWAInstall } from './lib/usePWAInstall.ts';
 import { AuthGate, AuthenticatedUser } from './components/AuthGate.tsx';
+import { CelebrationOverlay } from './components/CelebrationFeedback.tsx';
 import { NotificationDrawer } from './components/NotificationDrawer.tsx';
 import { VoiceAssistant } from './components/VoiceAssistant.tsx';
+
+const ReliefHubScene = lazy(() =>
+  import('./components/three/ReliefHubScene.tsx').then((m) => ({
+    default: m.ReliefHubScene,
+  }))
+);
 import { CitizenPortal } from './components/portals/CitizenPortal.tsx';
 import { HelperPortal } from './components/portals/HelperPortal.tsx';
 import { OfficerPortal } from './components/portals/OfficerPortal.tsx';
 import { AdminPortal } from './components/portals/AdminPortal.tsx';
 import { AuditorPortal } from './components/portals/AuditorPortal.tsx';
+import { PresentationReport } from './components/PresentationReport.tsx';
 
 const ROLE_TABS: Record<AuthenticatedUser['role'], string[]> = {
-  citizen: ['apply', 'cases', 'scam', 'policy', 'data'],
-  helper: ['families', 'apply', 'cases', 'scam'],
-  officer: ['queue'],
-  admin: ['analytics', 'evaluation', 'rules', 'policy', 'services'],
-  auditor: ['audit'],
+  citizen: ['apply', 'cases', 'scam', 'policy', 'data', 'presentation'],
+  helper: ['families', 'apply', 'cases', 'scam', 'presentation'],
+  officer: ['queue', 'presentation'],
+  admin: ['analytics', 'evaluation', 'rules', 'policy', 'services', 'presentation'],
+  auditor: ['audit', 'presentation'],
 };
 
 export default function App() {
@@ -41,6 +51,7 @@ export default function App() {
     nonce: number;
   } | null>(null);
   const [showIOSInstall, setShowIOSInstall] = useState(false);
+  const [show3DHub, setShow3DHub] = useState(false);
 
   const isOnline = useOnlineStatus();
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
@@ -104,7 +115,9 @@ export default function App() {
   const effectiveOffline = !isOnline || simulatedOffline;
 
   return (
+    <MotionConfig reducedMotion="user">
     <div className="min-h-screen bg-[#F4EFE5] text-[#202923] flex flex-col">
+      <CelebrationOverlay lang={lang} />
       {/* Top Bar (Strict 3-Zone Contract) */}
       <header className="sticky top-0 z-30 border-b border-[#CED6CC] bg-[#FAF7F0] px-4 sm:px-8 py-3.5 flex items-center justify-between gap-6">
         {/* Zone 1: Brand wordmark */}
@@ -164,6 +177,15 @@ export default function App() {
               Install iOS
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => setShow3DHub(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#17372E] bg-white px-3 py-1.5 text-xs font-semibold text-[#17372E] hover:bg-[#DCE6DA]/50 whitespace-nowrap"
+          >
+            <Box className="h-3.5 w-3.5 text-[#B77B50]" />
+            <span>{lang === 'ur' ? '3D مرکز' : '3D Hub'}</span>
+          </button>
 
           <button
             onClick={() => setShowNotifications(true)}
@@ -255,9 +277,15 @@ export default function App() {
             </p>
           </aside>
           <main className="flex-1 p-6 sm:p-8 max-w-6xl w-full mx-auto">
-            {user.role === 'officer' && <OfficerPortal lang={lang} />}
-            {user.role === 'admin' && <AdminPortal activeTab={activeTab} lang={lang} />}
-            {user.role === 'auditor' && <AuditorPortal lang={lang} />}
+            {activeTab === 'presentation' ? (
+              <PresentationReport lang={lang} userRole={user.role} />
+            ) : user.role === 'officer' ? (
+              <OfficerPortal lang={lang} />
+            ) : user.role === 'admin' ? (
+              <AdminPortal activeTab={activeTab} lang={lang} />
+            ) : (
+              <AuditorPortal lang={lang} />
+            )}
           </main>
         </div>
       ) : (
@@ -269,7 +297,9 @@ export default function App() {
             <span>{t(COPY.prototypeNotice, lang)}</span>
           </div>
 
-          {user.role === 'citizen' && (
+          {activeTab === 'presentation' ? (
+            <PresentationReport lang={lang} userRole={user.role} />
+          ) : user.role === 'citizen' ? (
             <CitizenPortal
               activeTab={activeTab}
               onTabChange={setActiveTab}
@@ -277,12 +307,14 @@ export default function App() {
               isOnline={isOnline}
               simulatedOffline={simulatedOffline}
               onSpeakText={(txt) =>
-                setSpeakRequest({ text: txt, lang, nonce: Date.now() })
+                setSpeakRequest({
+                  text: txt,
+                  lang: /[\u0600-\u06FF]/.test(txt) ? 'ur' : lang,
+                  nonce: Date.now(),
+                })
               }
             />
-          )}
-
-          {user.role === 'helper' && (
+          ) : (
             <HelperPortal
               activeTab={activeTab}
               onTabChange={setActiveTab}
@@ -290,7 +322,11 @@ export default function App() {
               isOnline={isOnline}
               simulatedOffline={simulatedOffline}
               onSpeakText={(txt) =>
-                setSpeakRequest({ text: txt, lang, nonce: Date.now() })
+                setSpeakRequest({
+                  text: txt,
+                  lang: /[\u0600-\u06FF]/.test(txt) ? 'ur' : lang,
+                  nonce: Date.now(),
+                })
               }
             />
           )}
@@ -298,14 +334,16 @@ export default function App() {
       )}
 
       {/* Persistent Floating Voice Assistant */}
-      <VoiceAssistant
-        lang={lang}
-        onToggleLang={handleToggleLang}
-        onNavigateTab={(tab) => {
-          if (tabs.includes(tab)) setActiveTab(tab);
-        }}
-        externalSpeakRequest={speakRequest}
-      />
+      {!show3DHub && (
+        <VoiceAssistant
+          lang={lang}
+          onToggleLang={handleToggleLang}
+          onNavigateTab={(tab) => {
+            if (tabs.includes(tab)) setActiveTab(tab);
+          }}
+          externalSpeakRequest={speakRequest}
+        />
+      )}
 
       {showNotifications && (
         <NotificationDrawer
@@ -334,6 +372,24 @@ export default function App() {
           </div>
         </div>
       )}
+      {show3DHub && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-40 flex items-center justify-center bg-[#17372E] text-sm font-semibold text-[#F4EFE5]">
+              {lang === 'ur' ? '3D منظر لوڈ ہو رہا ہے...' : 'Loading 3D Civic Hub...'}
+            </div>
+          }
+        >
+          <ReliefHubScene
+            lang={lang}
+            onClose={() => setShow3DHub(false)}
+            onJumpToTab={(tab) => {
+              if (tabs.includes(tab)) setActiveTab(tab);
+            }}
+          />
+        </Suspense>
+      )}
     </div>
+    </MotionConfig>
   );
 }

@@ -58,6 +58,7 @@ import {
   askApplicationAssistant,
   extractDocumentWithAI,
   extractFormFromSpeechWithAI,
+  extractFriendlyGeminiError,
   generateDecisionExplanation,
   retrievePolicyCitations,
   runTriageAgentWithAI,
@@ -1990,7 +1991,12 @@ apiRouter.post('/ai/voice/transcribe', requireAuth, rateLimit(20, 60_000), async
     res.json(result);
   } catch (err: any) {
     console.error('Audio transcription error:', err);
-    res.status(502).json({ error: err?.message || 'Speech transcription unavailable.' });
+    const msg = String(err?.message || '');
+    const isQuota = msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
+    res.status(isQuota ? 429 : 502).json({
+      error: extractFriendlyGeminiError(err, 'Speech transcription unavailable.'),
+      ...(isQuota ? { code: 'STT_QUOTA_EXCEEDED' } : {}),
+    });
   }
 });
 
@@ -2010,7 +2016,11 @@ apiRouter.post('/ai/voice/tts', requireAuth, rateLimit(30, 60_000), async (req: 
     res.json(audio);
   } catch (err: any) {
     console.error('TTS error:', err);
-    res.status(502).json({ error: err?.message || 'Voice synthesis failed.' });
+    const isQuota = err?.statusCode === 429 || err?.code === 'TTS_QUOTA_EXCEEDED' || String(err?.message || '').includes('429');
+    res.status(isQuota ? 429 : 502).json({
+      error: extractFriendlyGeminiError(err, 'Voice synthesis failed.'),
+      ...(isQuota ? { code: 'TTS_QUOTA_EXCEEDED' } : {}),
+    });
   }
 });
 
@@ -2115,7 +2125,11 @@ apiRouter.post('/ai/voice/fill-form', requireAuth, requireRole('citizen', 'helpe
     res.json(extracted);
   } catch (err: any) {
     console.error('Voice-to-form error:', err);
-    res.status(502).json({ error: err?.message || 'Could not extract fields from voice.' });
+    const msg = String(err?.message || '');
+    const isQuota = msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
+    res.status(isQuota ? 429 : 502).json({
+      error: extractFriendlyGeminiError(err, 'Could not extract fields from voice.'),
+    });
   }
 });
 

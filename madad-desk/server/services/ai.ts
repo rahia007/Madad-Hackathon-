@@ -63,16 +63,60 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
     } catch (err: any) {
       lastErr = err;
       const msg = String(err?.message || '');
+      const isDailyQuota = msg.includes('PerDay') || /limit:\s*\d+/i.test(msg);
       const isTransient =
-        msg.includes('503') ||
-        msg.includes('UNAVAILABLE') ||
-        msg.includes('429') ||
-        msg.includes('RESOURCE_EXHAUSTED');
+        !isDailyQuota &&
+        (msg.includes('503') ||
+          msg.includes('UNAVAILABLE') ||
+          msg.includes('429') ||
+          msg.includes('RESOURCE_EXHAUSTED'));
       if (!isTransient || i === retries) break;
       await new Promise((r) => setTimeout(r, 600 * (i + 1)));
     }
   }
   throw lastErr;
+}
+
+function shouldFallbackToLite(err: unknown): boolean {
+  const msg = String((err as any)?.message || err || '');
+  return (
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('503_TIMEOUT')
+  );
+}
+
+function normalizeAudioMimeType(raw?: string): string {
+  const base = String(raw || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  if (!base) return 'audio/webm';
+  if (base === 'video/webm') return 'audio/webm';
+  if (base === 'audio/x-wav' || base === 'audio/wave') return 'audio/wav';
+  if (base === 'audio/mpeg' || base === 'audio/mpga') return 'audio/mp3';
+  if (base === 'audio/x-m4a' || base === 'video/mp4') return 'audio/mp4';
+  if (base.startsWith('audio/')) return base;
+  return 'audio/webm';
+}
+
+export function extractFriendlyGeminiError(err: unknown, fallback = 'AI service temporarily unavailable.'): string {
+  const raw = String((err as any)?.message || err || '');
+  if (!raw) return fallback;
+  if (raw.includes('TTS_QUOTA_EXCEEDED') || raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED')) {
+    return 'Daily free Gemini voice quota reached. Please retry later or use text mode.';
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed?.error?.message) {
+      return String(parsed.error.message).split('\n')[0];
+    }
+  } catch {
+    // not JSON
+  }
+  return raw.slice(0, 220);
 }
 
 export interface PolicyCitation {
@@ -280,8 +324,7 @@ Guidelines:
         timeoutPromise,
       ]);
     } catch (err: any) {
-      const msg = String(err?.message || '');
-      if (msg.includes('503') || msg.includes('UNAVAILABLE')) {
+      if (shouldFallbackToLite(err)) {
         usedModel = 'gemini-3.1-flash-lite';
         usedFallback = true;
         response = await withRetry(
@@ -393,53 +436,83 @@ Compare extracted details against declared applicant data:
 CRITICAL PRIVACY RULE: Always mask any CNIC number as XXXXX-*******-X (show only first 5 and last 1 digit).
 Report if the document appears blurry, unreadable, cropped, or shows signs of digital editing/tampering.`;
 
+  let usedModel = 'gemini-4-hydrogen';
+  let usedFallback = false;
+
+  const docSchema = {
+    type: Type.OBJECT,
+    properties: {
+      documentType: { type: Type.STRING },
+      extractedName: { type: Type.STRING },
+      extractedCnicMasked: { type: Type.STRING },
+      extractedAge: { type: Type.NUMBER },
+      extractedIncome: { type: Type.NUMBER },
+      isBlurryOrUnreadable: { type: Type.BOOLEAN },
+      tamperSignals: { type: Type.ARRAY, items: { type: Type.STRING } },
+      inconsistencies: { type: Type.ARRAY, items: { type: Type.STRING } },
+      summaryEn: { type: Type.STRING },
+      summaryUr: { type: Type.STRING },
+    },
+    required: [
+      'documentType',
+      'isBlurryOrUnreadable',
+      'tamperSignals',
+      'inconsistencies',
+      'summaryEn',
+      'summaryUr',
+    ],
+  };
+
   try {
-    const response = await withRetry(
-      () =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: {
-            parts: [
-              { inlineData: { mimeType: params.mimeType, data: params.base64Data } },
-              { text: prompt },
-            ],
-          },
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                documentType: { type: Type.STRING },
-                extractedName: { type: Type.STRING },
-                extractedCnicMasked: { type: Type.STRING },
-                extractedAge: { type: Type.NUMBER },
-                extractedIncome: { type: Type.NUMBER },
-                isBlurryOrUnreadable: { type: Type.BOOLEAN },
-                tamperSignals: { type: Type.ARRAY, items: { type: Type.STRING } },
-                inconsistencies: { type: Type.ARRAY, items: { type: Type.STRING } },
-                summaryEn: { type: Type.STRING },
-                summaryUr: { type: Type.STRING },
-              },
-              required: [
-                'documentType',
-                'isBlurryOrUnreadable',
-                'tamperSignals',
-                'inconsistencies',
-                'summaryEn',
-                'summaryUr',
+    let response;
+    try {
+      response = await withRetry(
+        () =>
+          ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: {
+              parts: [
+                { inlineData: { mimeType: params.mimeType, data: params.base64Data } },
+                { text: prompt },
               ],
             },
-          },
-        }),
-      1
-    );
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: docSchema,
+            },
+          }),
+        1
+      );
+    } catch (err: any) {
+      if (!shouldFallbackToLite(err)) throw err;
+      usedModel = 'gemini-3.1-flash-lite';
+      usedFallback = true;
+      response = await withRetry(
+        () =>
+          ai.models.generateContent({
+            model: 'gemini-3.1-flash-lite',
+            contents: {
+              parts: [
+                { inlineData: { mimeType: params.mimeType, data: params.base64Data } },
+                { text: prompt },
+              ],
+            },
+            config: {
+              responseMimeType: 'application/json',
+              responseSchema: docSchema,
+            },
+          }),
+        1
+      );
+    }
 
     await logAiTelemetry({
       endpoint: '/api/applications/documents',
-      model: 'gemini-4-hydrogen',
+      model: usedModel,
       latencyMs: Date.now() - start,
       success: true,
+      usedFallback,
       inputTokensEst: 780,
     });
 
@@ -459,9 +532,10 @@ Report if the document appears blurry, unreadable, cropped, or shows signs of di
   } catch (err: any) {
     await logAiTelemetry({
       endpoint: '/api/applications/documents',
-      model: 'gemini-4-hydrogen',
+      model: usedModel,
       latencyMs: Date.now() - start,
       success: false,
+      usedFallback,
       errorMessage: err?.message,
     });
     throw err;
@@ -484,32 +558,56 @@ Rule Version: v${params.decision.ruleVersion}
 Deterministic Eligible: ${params.decision.deterministicEligible}
 Trace: ${params.decision.trace.join(' | ')}`;
 
-  const response = await withRetry(
-    () =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              aiSummaryEn: { type: Type.STRING },
-              aiSummaryUr: { type: Type.STRING },
-            },
-            required: ['aiSummaryEn', 'aiSummaryUr'],
+  let usedModel = 'gemini-4-hydrogen';
+  let usedFallback = false;
+  const explainSchema = {
+    type: Type.OBJECT,
+    properties: {
+      aiSummaryEn: { type: Type.STRING },
+      aiSummaryUr: { type: Type.STRING },
+    },
+    required: ['aiSummaryEn', 'aiSummaryUr'],
+  };
+
+  let response;
+  try {
+    response = await withRetry(
+      () =>
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: prompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: explainSchema,
           },
-        },
-      }),
-    1
-  );
+        }),
+      1
+    );
+  } catch (err: any) {
+    if (!shouldFallbackToLite(err)) throw err;
+    usedModel = 'gemini-3.1-flash-lite';
+    usedFallback = true;
+    response = await withRetry(
+      () =>
+        ai.models.generateContent({
+          model: 'gemini-3.1-flash-lite',
+          contents: prompt,
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: explainSchema,
+          },
+        }),
+      1
+    );
+  }
 
   await logAiTelemetry({
     endpoint: '/api/applications/explain',
-    model: 'gemini-4-hydrogen',
+    model: usedModel,
     latencyMs: Date.now() - start,
     success: true,
+    usedFallback,
     inputTokensEst: 320,
   });
 
@@ -552,7 +650,7 @@ STRICT RULES:
 2. When citing policy facts, mention the policy section code (e.g. POL-8171-01).
 3. Never invent government policies or promise money that is not approved in the verified records.
 4. Never reveal or speculate about other citizens' records.
-5. Reply primarily in ${params.lang === 'ur' ? 'simple respectful Urdu (with key case IDs or policy codes in English)' : 'clear, simple English'}.
+5. Reply primarily in ${params.lang === 'ur' ? 'simple respectful Pakistani Urdu script (اردو حروف، with key case IDs or policy codes in English)' : 'clear, simple English'}. NEVER output Hindi / Devanagari script (देवनागरी).
 6. Also classify detectedIntent for voice navigation: one of navigate_apply, navigate_cases, navigate_scam, navigate_data, switch_lang_ur, switch_lang_en, or general.`;
 
   const prompt = `User role: ${params.userRole}
@@ -623,8 +721,7 @@ ${params.message.slice(0, 1500)}
         timeoutPromise,
       ]);
     } catch (err: any) {
-      const msg = String(err?.message || '');
-      if (msg.includes('503') || msg.includes('UNAVAILABLE')) {
+      if (shouldFallbackToLite(err)) {
         return await fallbackCall();
       }
       throw err;
@@ -710,6 +807,7 @@ export async function extractFormFromSpeechWithAI(params: {
   const ai = getAiClient();
   const prompt = `Extract Pakistani public relief application fields from this spoken citizen statement (which may be in Urdu, Roman Urdu, or English).
 Never invent values not stated by the speaker; return null for any field not mentioned.
+NEVER output Hindi / Devanagari script (देवनागरी); write any Urdu text strictly in standard Pakistani Urdu script (اردو) or English.
 Normalize CNIC to 13 digits with dashes (XXXXX-XXXXXXX-X) if 13 digits are spoken.
 Convert spoken Urdu numbers like "بارہ ہزار" or "12 hazar" to integer 12000.
 
@@ -758,8 +856,7 @@ ${spokenText.slice(0, 1500)}
         timeoutPromise,
       ]);
     } catch (err: any) {
-      const msg = String(err?.message || '');
-      if (msg.includes('503') || msg.includes('UNAVAILABLE')) {
+      if (shouldFallbackToLite(err)) {
         usedModel = 'gemini-3.1-flash-lite';
         usedFallback = true;
         response = await withRetry(
@@ -1031,8 +1128,7 @@ After collecting tool outputs, provide a final grounded assessment referencing o
           timeoutPromise,
         ]);
       } catch (err: any) {
-        const msg = String(err?.message || '');
-        if ((msg.includes('503') || msg.includes('UNAVAILABLE')) && usedModel !== 'gemini-3.1-flash-lite') {
+        if (shouldFallbackToLite(err) && usedModel !== 'gemini-3.1-flash-lite') {
           usedModel = 'gemini-3.1-flash-lite';
           usedFallback = true;
           resp = await ai.models.generateContent({
@@ -1125,37 +1221,90 @@ export async function transcribeAudioWithAI(params: {
   langHint?: 'ur' | 'en';
 }): Promise<{ transcript: string; detectedLang: 'ur' | 'en' }> {
   const start = Date.now();
-  const ai = getAiClient();
+  const ai = getAiClient('v1beta');
+  let usedModel = 'gemini-3.5-transcribe';
+  let usedFallback = false;
+  const cleanMimeType = normalizeAudioMimeType(params.mimeType);
+
+  const contents = {
+    parts: [
+      {
+        inlineData: {
+          mimeType: cleanMimeType,
+          data: params.audioBase64,
+        },
+      },
+      {
+        text:
+          params.langHint === 'ur'
+            ? 'Transcribe this spoken Pakistani Urdu (or English/mixed Urdu) audio accurately. Write all Urdu/Hindustani words strictly in Pakistani Urdu Perso-Arabic script (اردو حروف، مثلاً: میری درخواست چیک کریں). NEVER output Hindi or Devanagari script (हिन्दी/देवनागरी). Keep any spoken CNIC numbers or digits clear. Return only the plain transcript.'
+            : 'Transcribe this spoken user request accurately. Write Urdu/Hindustani speech strictly in Pakistani Urdu Perso-Arabic script (اردو حروف) and English speech in English. NEVER output Hindi or Devanagari script (हिन्दी/देवनागरी). Return only the plain transcript.',
+      },
+    ],
+  };
 
   try {
-    const response = await withRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-3.5-transcribe',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: params.mimeType,
-                data: params.audioBase64,
-              },
-            },
-            {
-              text: `Transcribe this spoken user request accurately. The speaker is likely speaking Urdu or English (${params.langHint === 'ur' ? 'Urdu preferred' : 'English/Urdu'}). Return only the plain transcript.`,
-            },
-          ],
-        },
-      })
-    );
+    let response;
+    try {
+      response = await withRetry(
+        () =>
+          ai.models.generateContent({
+            model: 'gemini-3.5-transcribe',
+            contents,
+          }),
+        1
+      );
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (
+        msg.includes('404') ||
+        msg.includes('NOT_FOUND') ||
+        msg.includes('not found') ||
+        msg.includes('not supported') ||
+        shouldFallbackToLite(err)
+      ) {
+        usedModel = 'gemini-3.1-flash-lite';
+        usedFallback = true;
+        response = await withRetry(
+          () =>
+            ai.models.generateContent({
+              model: 'gemini-3.1-flash-lite',
+              contents,
+            }),
+          1
+        );
+      } else {
+        throw err;
+      }
+    }
+
+    let transcript = (response.text ?? '').trim();
+
+    // If the speech model still emitted Hindi Devanagari characters, convert them strictly into Pakistani Urdu script
+    if (/[\u0900-\u097F]/.test(transcript)) {
+      try {
+        const conv = await getAiClient().models.generateContent({
+          model: 'gemini-3.1-flash-lite',
+          contents: `Convert this spoken transcript from Hindi/Devanagari script into natural Pakistani Urdu Perso-Arabic script (اردو حروف). Preserve any English words, numbers, or CNIC digits. Never include any Devanagari characters. Return only the converted Urdu text:\n\n${transcript}`,
+        });
+        const converted = (conv.text ?? '').trim();
+        if (converted && !/[\u0900-\u097F]/.test(converted)) {
+          transcript = converted;
+        }
+      } catch {
+        // Keep original transcript if conversion call fails
+      }
+    }
 
     await logAiTelemetry({
       endpoint: '/api/ai/voice/transcribe',
-      model: 'gemini-3.5-transcribe',
+      model: usedModel,
       latencyMs: Date.now() - start,
       success: true,
+      usedFallback,
       inputTokensEst: 400,
     });
 
-    const transcript = (response.text ?? '').trim();
     const hasArabicScript = /[\u0600-\u06FF]/.test(transcript);
     return {
       transcript,
@@ -1164,9 +1313,10 @@ export async function transcribeAudioWithAI(params: {
   } catch (err: any) {
     await logAiTelemetry({
       endpoint: '/api/ai/voice/transcribe',
-      model: 'gemini-3.5-transcribe',
+      model: usedModel,
       latencyMs: Date.now() - start,
       success: false,
+      usedFallback,
       errorMessage: err?.message,
     });
     throw err;
@@ -1194,38 +1344,100 @@ function wrapPcmAsWav(pcmBuffer: Buffer, sampleRate = 24000, channels = 1, bitsP
   return Buffer.concat([header, pcmBuffer]);
 }
 
+const ttsAudioCache = new Map<string, { audioBase64: string; mimeType: 'audio/wav' }>();
+
+function sanitizeTextForTts(raw: string): string {
+  return raw
+    .replace(/[*_`#>]/g, ' ')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 800);
+}
+
 export async function synthesizeSpeechWithAI(params: {
   text: string;
   lang: 'ur' | 'en';
 }): Promise<{ audioBase64: string; mimeType: 'audio/wav' }> {
   const start = Date.now();
   const ai = getAiClient('v1beta');
-  const cleanText = params.text.trim().slice(0, 900);
+  const cleanText = sanitizeTextForTts(params.text);
+  if (!cleanText) {
+    throw new Error('Text is required for speech synthesis.');
+  }
 
-  try {
-    const response = await withRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-3.8-flash-lite-tts',
-        contents: [
-          {
-            role: 'user',
-            parts: [{ text: cleanText }],
-          },
-        ],
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: {
-                voiceName: params.lang === 'ur' ? 'Zephyr' : 'Kore',
-              },
-            },
+  const hasUrduChars = /[\u0600-\u06FF]/.test(cleanText);
+  const effectiveLang: 'ur' | 'en' = hasUrduChars ? 'ur' : params.lang;
+  const cacheKey = `${effectiveLang}:${cleanText}`;
+  const cached = ttsAudioCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const ttsContents = [
+    {
+      role: 'user' as const,
+      parts: [
+        {
+          text: cleanText,
+          speechMetadata: {
+            style:
+              effectiveLang === 'ur'
+                ? 'Warm, clear, respectful Pakistani Urdu public service assistant'
+                : 'Clear, helpful public service assistant',
           },
         },
-      })
-    );
+      ],
+    },
+  ];
 
-    const inline = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+  const ttsConfig = {
+    responseModalities: ['AUDIO'],
+    speechConfig: {
+      voiceConfig: {
+        prebuiltVoiceConfig: {
+          voiceName: effectiveLang === 'ur' ? 'Zephyr' : 'Kore',
+        },
+      },
+    },
+  };
+
+  let usedModel = 'gemini-3.8-flash-lite-tts';
+  let usedFallback = false;
+
+  try {
+    let response;
+    try {
+      response = await withRetry(
+        () =>
+          ai.models.generateContent({
+            model: 'gemini-3.8-flash-lite-tts',
+            contents: ttsContents,
+            config: ttsConfig,
+          }),
+        1
+      );
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (msg.includes('404') || msg.includes('NOT_FOUND') || shouldFallbackToLite(err)) {
+        usedModel = 'gemini-3.8-flash-tts';
+        usedFallback = true;
+        response = await withRetry(
+          () =>
+            ai.models.generateContent({
+              model: 'gemini-3.8-flash-tts',
+              contents: ttsContents,
+              config: ttsConfig,
+            }),
+          1
+        );
+      } else {
+        throw err;
+      }
+    }
+
+    const parts = response.candidates?.[0]?.content?.parts || [];
+    const inline = parts.find((p: any) => p?.inlineData?.data)?.inlineData;
     const rawBase64 = inline?.data;
     if (!rawBase64) {
       throw new Error('TTS model did not return audio output.');
@@ -1233,9 +1445,10 @@ export async function synthesizeSpeechWithAI(params: {
 
     await logAiTelemetry({
       endpoint: '/api/ai/voice/tts',
-      model: 'gemini-3.8-flash-lite-tts',
+      model: usedModel,
       latencyMs: Date.now() - start,
       success: true,
+      usedFallback,
       inputTokensEst: Math.max(40, Math.round(cleanText.length / 3)),
     });
 
@@ -1243,18 +1456,36 @@ export async function synthesizeSpeechWithAI(params: {
     const hasRiffHeader = rawBuf.length >= 12 && rawBuf.subarray(0, 4).toString('ascii') === 'RIFF';
     const wavBuf = hasRiffHeader ? rawBuf : wrapPcmAsWav(rawBuf);
 
-    return {
+    const output = {
       audioBase64: wavBuf.toString('base64'),
-      mimeType: 'audio/wav',
+      mimeType: 'audio/wav' as const,
     };
+
+    if (ttsAudioCache.size >= 40) {
+      const oldestKey = ttsAudioCache.keys().next().value;
+      if (oldestKey) ttsAudioCache.delete(oldestKey);
+    }
+    ttsAudioCache.set(cacheKey, output);
+
+    return output;
   } catch (err: any) {
     await logAiTelemetry({
       endpoint: '/api/ai/voice/tts',
-      model: 'gemini-3.8-flash-lite-tts',
+      model: usedModel,
       latencyMs: Date.now() - start,
       success: false,
+      usedFallback,
       errorMessage: err?.message,
     });
+    const msg = String(err?.message || '');
+    if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+      const quotaErr: any = new Error(
+        'TTS_QUOTA_EXCEEDED: Daily free Gemini voice quota reached. Try again later or read the Urdu reply on screen.'
+      );
+      quotaErr.statusCode = 429;
+      quotaErr.code = 'TTS_QUOTA_EXCEEDED';
+      throw quotaErr;
+    }
     throw err;
   }
 }
