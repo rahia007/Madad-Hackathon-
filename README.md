@@ -10,7 +10,7 @@ Built with **React 19**, **TypeScript**, **Node.js**, **Express**, **PostgreSQL 
 
 ---
 **DEMO**
-https://madad-desk.ai.studio
+https://madad-desk.ai.studio/
 
 ---
 
