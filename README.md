@@ -10,7 +10,7 @@ Designed as an **Installable Progressive Web App (PWA)** backed by **Express**, 
 
 ---
 **DEMO**
-https://madad-desk-929893404656.asia-southeast1.run.app
+https://madad-desk.ai.studio
 
 ## Core Design Principles
 
